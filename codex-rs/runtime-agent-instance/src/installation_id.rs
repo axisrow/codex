@@ -1,72 +1,75 @@
+use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Error;
+use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Result;
 use std::io::Seek;
-use std::io::SeekFrom;
 use std::io::Write;
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
-use tokio::fs;
 use uuid::Uuid;
 
 const INSTALLATION_ID_FILENAME: &str = "installation_id";
 
 pub async fn resolve_installation_id(codex_home: &AbsolutePathBuf) -> Result<String> {
-    let path = codex_home.join(INSTALLATION_ID_FILENAME);
-    fs::create_dir_all(codex_home).await?;
+    let codex_home = codex_home.clone();
     tokio::task::spawn_blocking(move || {
+        let path = codex_home.join(INSTALLATION_ID_FILENAME);
+        let context = |operation: &str, err: Error| {
+            Error::new(
+                err.kind(),
+                format!("failed to {operation} {}: {err}", path.display()),
+            )
+        };
+        let read_id = |file: &mut File| -> Result<Option<String>> {
+            let mut contents = String::new();
+            file.read_to_string(&mut contents)
+                .map_err(|err| context("read", err))?;
+            Ok(Uuid::parse_str(contents.trim())
+                .ok()
+                .map(|id| id.to_string()))
+        };
+
+        match File::open(&path) {
+            Ok(mut file) => {
+                file.lock_shared()
+                    .map_err(|err| context("lock for reading", err))?;
+                if let Some(id) = read_id(&mut file)? {
+                    return Ok(id);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                std::fs::create_dir_all(&codex_home)
+                    .map_err(|err| context("create parent directory for", err))?;
+            }
+            Err(err) => return Err(context("open for reading", err)),
+        }
+
+        // Another process may have initialized the ID since we dropped the shared lock.
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true);
-
         #[cfg(unix)]
-        {
-            options.mode(0o644);
-        }
-
-        let mut file = options.open(&path)?;
-        file.lock_shared()?;
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)?;
-        if Uuid::parse_str(contents.trim()).is_err() {
-            // Another process can initialize the ID while we switch locks. Read it again
-            // under the exclusive lock before deciding whether to create a new one.
-            file.unlock()?;
-            file.lock()?;
-            file.seek(SeekFrom::Start(0))?;
-            contents.clear();
-            file.read_to_string(&mut contents)?;
-        }
-
-        #[cfg(unix)]
-        {
-            let metadata = file.metadata()?;
-            let current_mode = metadata.permissions().mode() & 0o777;
-            if current_mode != 0o644 {
-                let mut permissions = metadata.permissions();
-                permissions.set_mode(0o644);
-                file.set_permissions(permissions)?;
-            }
-        }
-
-        let trimmed = contents.trim();
-        if !trimmed.is_empty()
-            && let Ok(existing) = Uuid::parse_str(trimmed)
-        {
-            return Ok(existing.to_string());
+        options.mode(0o644);
+        let mut file = options
+            .open(&path)
+            .map_err(|err| context("open for writing", err))?;
+        file.lock()
+            .map_err(|err| context("lock for writing", err))?;
+        if let Some(id) = read_id(&mut file)? {
+            return Ok(id);
         }
 
         let installation_id = Uuid::new_v4().to_string();
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(installation_id.as_bytes())?;
-        file.flush()?;
-        file.sync_all()?;
-
+        file.rewind().map_err(|err| context("rewind", err))?;
+        file.set_len(0).map_err(|err| context("truncate", err))?;
+        file.write_all(installation_id.as_bytes())
+            .map_err(|err| context("write", err))?;
+        file.flush().map_err(|err| context("flush", err))?;
+        file.sync_all().map_err(|err| context("sync", err))?;
         Ok(installation_id)
     })
     .await?
@@ -108,7 +111,9 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(mode, 0o644);
+            // The process umask can withhold group or other read access.
+            assert_eq!(mode & 0o600, 0o600);
+            assert_eq!(mode & !0o644, 0);
         }
     }
 
@@ -158,8 +163,61 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o777,
-            0o644
+            0o600
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reuses_read_only_id_without_changing_the_file() {
+        let home = TempDir::new().expect("create temp dir");
+        let root = AbsolutePathBuf::from_absolute_path(home.path()).expect("absolute home");
+        let path = home.path().join(INSTALLATION_ID_FILENAME);
+        let id = Uuid::new_v4().to_string();
+        let contents = format!("{id}\n");
+        std::fs::write(&path, &contents).expect("write ID");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+            .expect("make ID read-only");
+
+        assert_eq!(resolve_installation_id(&root).await.expect("reuse ID"), id);
+        assert_eq!(std::fs::read_to_string(&path).expect("read ID"), contents);
+        assert_eq!(
+            path.metadata().expect("stat ID").permissions().mode() & 0o777,
+            0o400
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_initializers_share_one_persisted_id() {
+        let home = TempDir::new().expect("create temp dir");
+        let root =
+            AbsolutePathBuf::from_absolute_path(home.path().join("new")).expect("absolute home");
+        let (first, second) = tokio::try_join!(
+            resolve_installation_id(&root),
+            resolve_installation_id(&root),
+        )
+        .expect("resolve both IDs");
+        assert_eq!(first, second);
+        assert_eq!(
+            std::fs::read_to_string(root.join(INSTALLATION_ID_FILENAME)).expect("read ID"),
+            first
+        );
+    }
+
+    #[tokio::test]
+    async fn read_error_identifies_file_without_replacing_it() {
+        let home = TempDir::new().expect("create temp dir");
+        let root = AbsolutePathBuf::from_absolute_path(home.path()).expect("absolute home");
+        let path = home.path().join(INSTALLATION_ID_FILENAME);
+        std::fs::write(&path, [0xff]).expect("write non-UTF-8 data");
+
+        let err = resolve_installation_id(&root)
+            .await
+            .expect_err("read must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("failed to read"));
+        assert!(err.to_string().contains(INSTALLATION_ID_FILENAME));
+        assert_eq!(std::fs::read(path).expect("read original bytes"), [0xff]);
     }
 
     #[tokio::test]
